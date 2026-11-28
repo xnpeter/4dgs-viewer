@@ -137,11 +137,13 @@ void main() {
     return;
   }
   float maxPxRadius = ${QUAD_RADIUS.toFixed(1)} * sqrt(major);
-  // Cull giant camera-blocking near-eye floaters (>60% of viewport width) without affecting normal splats.
-  if (maxPxRadius > max(u_viewport.x, u_viewport.y) * 0.60) {
+  float maxDim = max(u_viewport.x, u_viewport.y);
+  // Cull giant camera-blocking near-eye floaters (>35% viewport) and softly fade >20% blobs.
+  if (maxPxRadius > maxDim * 0.35) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
   }
+  float giantFade = 1.0 - smoothstep(maxDim * 0.20, maxDim * 0.35, maxPxRadius);
 
   vec2 axis1 = abs(b) < 1e-9 ? (a >= c ? vec2(1.0, 0.0) : vec2(0.0, 1.0))
                              : normalize(vec2(b, major - a));
@@ -156,7 +158,7 @@ void main() {
   vec3 dc = texelFetch(u_colour, texelAt(textureSize(u_colour, 0).x, gaussian), 0).rgb;
   vec3 lin = clamp(evalSH(gaussian, g0.xyz, dc), 0.0, 1.0);
   vec3 srgb = vec3(linearToSrgb(lin.r), linearToSrgb(lin.g), linearToSrgb(lin.b));
-  v_colour = vec4(srgb, g0.w);
+  v_colour = vec4(srgb, g0.w * giantFade);
   v_offset = a_corner * ${QUAD_RADIUS.toFixed(1)};
 }
 `;
