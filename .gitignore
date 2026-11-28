@@ -2,3 +2,6 @@ node_modules/
 dist/
 .sdk-packs/
 *.log
+
+# Local test .4dgs symlinks
+public/*.4dgs
