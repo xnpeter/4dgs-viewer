@@ -1,13 +1,14 @@
 /**
- * High-performance WebGL2 Gaussian Splat rasterizer for 4dgs scenes.
+ * High-performance WebGL2 4D Gaussian Splat rasterizer for 4dgs scenes.
  *
- * Optimizations over the reference implementation while preserving exact visual math:
- * - 16-bit O(N) counting sort over view-space depth (replaces O(N log N) JS comparison sort)
- * - View-frustum culling before sorting (cuts work 3x-5x when zoomed in)
- * - Sort + index-buffer caching when camera and scene instant have not changed
- * - GPU-side spherical harmonics evaluation (degrees 1-3 in vertex shader, uploaded once per instant)
- * - Allocation-free covariance computation in setFrame (zero per-splat JS arrays / GC stalls)
- * - Giant near-camera splat guard to prevent close-up floater blobs from blocking the viewport
+ * Optimizations while preserving exact spec semantics:
+ * - GPU-side 4D temporal evaluation: `pos + motion*(t - mu_t)` & `alpha * exp(-0.5*((t-mu_t)/sigma_t)^2)`
+ *   evaluated directly in the vertex shader via `u_time` uniform (zero texture uploads per playback frame!)
+ * - Static chunk prefix reuse: persistent static root chunks stay resident in GPU memory across
+ *   leaf-chunk transitions; only changing tail chunks are packed and uploaded via partial texSubImage2D
+ * - GPU-side spherical harmonics (SH1-SH3) evaluated in the vertex shader
+ * - 16-bit O(N) counting sort with view-frustum culling and camera/time sort caching
+ * - Allocation-free covariance packing & near-eye giant-splat fade/cull guard
  */
 
 const TEXTURE_WIDTH = 1024;
@@ -22,6 +23,10 @@ precision highp int;
 uniform sampler2D u_geometry;
 uniform sampler2D u_colour;
 uniform sampler2D u_sh;
+uniform sampler2D u_temporal;
+uniform int u_isTemporal;
+uniform float u_time;
+uniform float u_cutoff;
 uniform int u_shDegree;
 uniform int u_shCoeffs;
 uniform int u_shTexels;
@@ -106,7 +111,27 @@ void main() {
   vec4 g1 = texelFetch(u_geometry, texelAt(width, gaussian * 3 + 1), 0);
   vec4 g2 = texelFetch(u_geometry, texelAt(width, gaussian * 3 + 2), 0);
 
-  vec4 viewPosition = u_view * vec4(g0.xyz, 1.0);
+  vec3 worldPos = g0.xyz;
+  float alpha = g0.w;
+  if (u_isTemporal != 0) {
+    int tWidth = textureSize(u_temporal, 0).x;
+    vec4 tp0 = texelFetch(u_temporal, texelAt(tWidth, gaussian * 2), 0);
+    vec4 tp1 = texelFetch(u_temporal, texelAt(tWidth, gaussian * 2 + 1), 0);
+    float dt = u_time - tp0.w;
+    worldPos += tp0.xyz * dt;
+    float invSig = tp1.x;
+    if (invSig > 0.0) {
+      float z = dt * invSig;
+      float marginal = exp(-0.5 * z * z);
+      if (marginal < u_cutoff) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      alpha *= marginal;
+    }
+  }
+
+  vec4 viewPosition = u_view * vec4(worldPos, 1.0);
   if (-viewPosition.z < u_near) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -156,9 +181,9 @@ void main() {
   gl_Position = vec4(clip.xy + offsetPixels * 2.0 / u_viewport * clip.w, clip.z, clip.w);
 
   vec3 dc = texelFetch(u_colour, texelAt(textureSize(u_colour, 0).x, gaussian), 0).rgb;
-  vec3 lin = clamp(evalSH(gaussian, g0.xyz, dc), 0.0, 1.0);
+  vec3 lin = clamp(evalSH(gaussian, worldPos, dc), 0.0, 1.0);
   vec3 srgb = vec3(linearToSrgb(lin.r), linearToSrgb(lin.g), linearToSrgb(lin.b));
-  v_colour = vec4(srgb, g0.w * giantFade);
+  v_colour = vec4(srgb, alpha * giantFade);
   v_offset = a_corner * ${QUAD_RADIUS.toFixed(1)};
 }
 `;
@@ -209,6 +234,10 @@ export class SplatRenderer {
       geometry: gl.getUniformLocation(this.program, "u_geometry"),
       colour: gl.getUniformLocation(this.program, "u_colour"),
       sh: gl.getUniformLocation(this.program, "u_sh"),
+      temporal: gl.getUniformLocation(this.program, "u_temporal"),
+      isTemporal: gl.getUniformLocation(this.program, "u_isTemporal"),
+      time: gl.getUniformLocation(this.program, "u_time"),
+      cutoff: gl.getUniformLocation(this.program, "u_cutoff"),
       shDegree: gl.getUniformLocation(this.program, "u_shDegree"),
       shCoeffs: gl.getUniformLocation(this.program, "u_shCoeffs"),
       shTexels: gl.getUniformLocation(this.program, "u_shTexels"),
@@ -249,6 +278,26 @@ export class SplatRenderer {
     this.activeShCoeffs = 0;
     this.activeShTexels = 0;
 
+    // Lazily allocated GPU temporal buffers (only created when GPU temporal mode is used).
+    this.temporalTexture = null;
+    this.temporalLayout = { width: TEXTURE_WIDTH, rows: 0, texels: 0 };
+    this.temporalData = null;
+    this.temporalCapacity = 0;
+    this.tPos = null;
+    this.tMot = null;
+    this.tMu = null;
+    this.tHalfLife = null;
+    this.tWinLo = null;
+    this.tWinHi = null;
+
+    this.isTemporal = false;
+    this.temporalKey = null;
+    this.temporalTime = 0;
+    this.temporalCutoff = 0.01;
+    this.temporalTotalCount = 0;
+    this.liveCount = 0;
+    this.uploadedChunkOffsets = [];
+
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.maxViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
     this.geometryLayout = { width: TEXTURE_WIDTH, rows: 0, texels: 0 };
@@ -257,22 +306,28 @@ export class SplatRenderer {
     this.frame = null;
     this.frameSerial = 0;
 
-    // Reusable O(N) counting-sort buffers and sort cache
     this.bucketCounts = new Uint32Array(SORT_BUCKETS);
     this.bucketKeys = null;
     this.visIndices = null;
     this.sortedForFrame = -1;
     this.sortedForCamera = -1;
     this.sortedForAspect = -1;
+    this.sortedForTime = NaN;
     this.sortedVisible = 0;
   }
 
   get count() {
+    if (this.isTemporal) return this.liveCount;
     return this.frame === null ? 0 : this.frame.count;
   }
 
   clear() {
     this.frame = null;
+    this.isTemporal = false;
+    this.temporalKey = null;
+    this.temporalTotalCount = 0;
+    this.liveCount = 0;
+    this.uploadedChunkOffsets = [];
     this.frameSerial += 1;
     this.sortedForFrame = -1;
     this.sortedVisible = 0;
@@ -282,7 +337,12 @@ export class SplatRenderer {
     this.contextLossExtension?.restoreContext();
   }
 
+  /** Standard single-instant Frame upload (used for landing frame, keyframe-delta, streamed, objects). */
   setFrame(frame) {
+    this.isTemporal = false;
+    this.temporalKey = null;
+    this.uploadedChunkOffsets = [];
+
     if (frame.count > 0) this.ensureCapacity(frame.count);
 
     if (frame.count === 0) {
@@ -296,147 +356,230 @@ export class SplatRenderer {
     }
 
     const count = frame.count;
-    const geometry = this.geometryData;
-    const colours = this.colourData;
-    const centers = frame.centers;
-    const scales = frame.scales;
-    const rotations = frame.rotations;
-    const fcolors = frame.colors;
-
-    // Allocation-free geometry + linear DC colour packing in one pass.
-    for (let i = 0; i < count; i++) {
-      const at = i * 12;
-      const c3 = i * 3;
-      const c4 = i * 4;
-      geometry[at] = centers[c3];
-      geometry[at + 1] = centers[c3 + 1];
-      geometry[at + 2] = centers[c3 + 2];
-      geometry[at + 3] = fcolors[c4 + 3];
-
-      const qx = rotations[c4];
-      const qy = rotations[c4 + 1];
-      const qz = rotations[c4 + 2];
-      const qw = rotations[c4 + 3];
-      const r00 = 1 - 2 * (qy * qy + qz * qz);
-      const r10 = 2 * (qx * qy + qw * qz);
-      const r20 = 2 * (qx * qz - qw * qy);
-      const r01 = 2 * (qx * qy - qw * qz);
-      const r11 = 1 - 2 * (qx * qx + qz * qz);
-      const r21 = 2 * (qy * qz + qw * qx);
-      const r02 = 2 * (qx * qz + qw * qy);
-      const r12 = 2 * (qy * qz - qw * qx);
-      const r22 = 1 - 2 * (qx * qx + qy * qy);
-
-      const sx = scales[c3];
-      const sy = scales[c3 + 1];
-      const sz = scales[c3 + 2];
-
-      const m00 = r00 * sx, m10 = r10 * sx, m20 = r20 * sx;
-      const m01 = r01 * sy, m11 = r11 * sy, m21 = r21 * sy;
-      const m02 = r02 * sz, m12 = r12 * sz, m22 = r22 * sz;
-
-      geometry[at + 4] = m00 * m00 + m01 * m01 + m02 * m02;
-      geometry[at + 5] = m00 * m10 + m01 * m11 + m02 * m12;
-      geometry[at + 6] = m00 * m20 + m01 * m21 + m02 * m22;
-      geometry[at + 7] = 0;
-      geometry[at + 8] = m10 * m10 + m11 * m11 + m12 * m12;
-      geometry[at + 9] = m10 * m20 + m11 * m21 + m12 * m22;
-      geometry[at + 10] = m20 * m20 + m21 * m21 + m22 * m22;
-      geometry[at + 11] = 0;
-
-      // Store linear DC RGB in colourTexture; vertex shader adds SH and converts to sRGB.
-      const cr = fcolors[c4];
-      const cg = fcolors[c4 + 1];
-      const cb = fcolors[c4 + 2];
-      colours[c4] = cr <= 0 ? 0 : cr >= 1 ? 255 : (cr * 255 + 0.5) | 0;
-      colours[c4 + 1] = cg <= 0 ? 0 : cg >= 1 ? 255 : (cg * 255 + 0.5) | 0;
-      colours[c4 + 2] = cb <= 0 ? 0 : cb >= 1 ? 255 : (cb * 255 + 0.5) | 0;
-      colours[c4 + 3] = 255;
-    }
+    packGeometryAndColorRange(
+      this.geometryData,
+      this.colourData,
+      0,
+      frame.centers,
+      frame.scales,
+      frame.rotations,
+      frame.colors,
+      count,
+    );
 
     const gl = this.gl;
-    const geomRows = rowsFor(this.geometryLayout, count * 3);
-    while (gl.getError() !== gl.NO_ERROR) {}
-    gl.bindTexture(gl.TEXTURE_2D, this.geometryTexture);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
+    uploadTextureRows(
+      gl,
+      this.geometryTexture,
+      this.geometryLayout,
+      this.geometryData,
       0,
-      0,
-      0,
-      geomRows.width,
-      geomRows.rows,
+      count * 3,
       gl.RGBA,
       gl.FLOAT,
-      geometry.subarray(0, geomRows.rows * geomRows.width * 4),
+      `WebGL2 could not upload geometry for ${count} live gaussians`,
+      "The frame was not published; the file is fine, but this page does not have enough available GPU capacity.",
     );
-    let uploadError = gl.getError();
-    if (uploadError !== gl.NO_ERROR) {
-      const why =
-        uploadError === gl.OUT_OF_MEMORY
-          ? "the device reported OUT_OF_MEMORY"
-          : `WebGL reported error 0x${uploadError.toString(16)}`;
-      throw new RendererCapabilityError(
-        `WebGL2 could not upload geometry for ${count} live gaussians: ${why}. ` +
-          "The frame was not published; the file is fine, but this page does not have " +
-          "enough available GPU capacity.",
-      );
-    }
 
-    const colRows = rowsFor(this.colourLayout, count);
-    gl.bindTexture(gl.TEXTURE_2D, this.colourTexture);
-    gl.texSubImage2D(
-      gl.TEXTURE_2D,
+    uploadTextureRows(
+      gl,
+      this.colourTexture,
+      this.colourLayout,
+      this.colourData,
       0,
-      0,
-      0,
-      colRows.width,
-      colRows.rows,
+      count,
       gl.RGBA,
       gl.UNSIGNED_BYTE,
-      colours.subarray(0, colRows.rows * colRows.width * 4),
+      `WebGL2 could not upload colours for ${count} live gaussians`,
+      "The colour state was not marked current; the file is fine, but this page does not have enough available GPU capacity.",
     );
-    uploadError = gl.getError();
-    if (uploadError !== gl.NO_ERROR) {
-      const why =
-        uploadError === gl.OUT_OF_MEMORY
-          ? "the device reported OUT_OF_MEMORY"
-          : `WebGL reported error 0x${uploadError.toString(16)}`;
-      throw new RendererCapabilityError(
-        `WebGL2 could not upload colours for ${count} live gaussians: ${why}. ` +
-          "The colour state was not marked current; the file is fine, but this page does " +
-          "not have enough available GPU capacity.",
-      );
-    }
 
-    // Upload view-dependent SH coefficients ONCE per scene instant onto the GPU.
-    this.uploadSH(frame);
+    this.uploadSHFromFlat(frame.sh, frame.shCoefficients, frame.shDegree, count);
 
     this.frame = frame;
     this.frameSerial += 1;
     this.sortedForFrame = -1;
   }
 
-  uploadSH(frame) {
-    const hasSh = frame.sh !== null && frame.shCoefficients > 0 && frame.shDegree > 0;
-    if (!hasSh) {
-      this.activeShDegree = 0;
-      this.activeShCoeffs = 0;
-      this.activeShTexels = 0;
-      return;
-    }
-    const coeffs = frame.shCoefficients;
-    const bytesPerGaussian = 3 * coeffs;
-    const texelsPerGaussian = Math.ceil(bytesPerGaussian / 4);
-    const totalTexels = frame.count * texelsPerGaussian;
-    const limit = this.maxTextureSize;
-    if (totalTexels > limit * limit) {
-      // Gracefully fall back to SH0 if GPU MAX_TEXTURE_SIZE cannot hold full SH table.
-      this.activeShDegree = 0;
-      this.activeShCoeffs = 0;
-      this.activeShTexels = 0;
+  /**
+   * High-speed GPU 4D temporal batch update.
+   * Within the same chunk set, only updates the `u_time` scalar (0 bytes uploaded).
+   * Across chunk boundaries, reuses matching leading static chunks without re-packing or re-uploading them.
+   */
+  setTemporalBatch(batch, time) {
+    if (this.isTemporal && this.temporalKey === batch.key) {
+      this.temporalTime = time;
       return;
     }
 
+    const chunks = batch.chunks;
+    let totalCount = 0;
+    for (let c = 0; c < chunks.length; c++) totalCount += chunks[c].gaussians.count;
+
+    if (totalCount === 0) {
+      this.isTemporal = true;
+      this.temporalKey = batch.key;
+      this.temporalTime = time;
+      this.temporalCutoff = batch.cutoff;
+      this.temporalTotalCount = 0;
+      this.liveCount = 0;
+      this.uploadedChunkOffsets = [];
+      this.frameSerial += 1;
+      this.sortedForFrame = -1;
+      return;
+    }
+
+    this.ensureCapacity(totalCount);
+    if (!this.ensureTemporalCapacity(totalCount)) {
+      throw new RendererCapabilityError(
+        `WebGL2 could not allocate temporal GPU textures for ${totalCount} gaussians.`,
+      );
+    }
+
+    // Determine longest matching prefix of already-resident chunks (e.g. persistent static root chunk).
+    let prefixChunks = 0;
+    let prefixCount = 0;
+    const prevOffsets = this.isTemporal ? this.uploadedChunkOffsets : [];
+    const maxPrefix = Math.min(prevOffsets.length, chunks.length);
+    while (prefixChunks < maxPrefix && prevOffsets[prefixChunks] === chunks[prefixChunks].chunkOffset) {
+      prefixCount += chunks[prefixChunks].gaussians.count;
+      prefixChunks += 1;
+    }
+
+    const windows = batch.windows;
+    const windowCount = windows ? windows.length >>> 1 : 0;
+    const cutoff = batch.cutoff;
+    const supportK = cutoff > 0 && cutoff < 1 ? Math.sqrt(-2.0 * Math.log(cutoff)) : 100.0;
+
+    // Pack ONLY the tail chunks [prefixChunks .. chunks.length).
+    let at = prefixCount;
+    for (let c = prefixChunks; c < chunks.length; c++) {
+      const g = chunks[c].gaussians;
+      const n = g.count;
+      if (n === 0) continue;
+
+      packGeometryAndColorRange(
+        this.geometryData,
+        this.colourData,
+        at,
+        g.positions,
+        g.scales,
+        g.rotations,
+        g.colors,
+        n,
+      );
+
+      const tData = this.temporalData;
+      const tPos = this.tPos;
+      const tMot = this.tMot;
+      const tMu = this.tMu;
+      const tHalf = this.tHalfLife;
+      const tLo = this.tWinLo;
+      const tHi = this.tWinHi;
+
+      const pos = g.positions;
+      const mot = g.motions;
+      const mu = g.muT;
+      const sig = g.sigmaT;
+      const winIdx = g.windowIndex;
+
+      tPos.set(pos.subarray(0, n * 3), at * 3);
+      tMot.set(mot.subarray(0, n * 3), at * 3);
+      tMu.set(mu.subarray(0, n), at);
+
+      for (let i = 0; i < n; i++) {
+        const dst = at + i;
+        const i3 = i * 3;
+        const t8 = dst * 8;
+        const sVal = sig[i];
+        const finite = Number.isFinite(sVal);
+        const invSig = finite ? (sVal > 0 ? 1.0 / sVal : 1e30) : 0.0;
+        const half = finite ? (sVal > 0 ? supportK * sVal : 0.0) : Infinity;
+
+        let lo = -Infinity;
+        let hi = Infinity;
+        if (windowCount > 0 && winIdx) {
+          const wi = winIdx[i];
+          if (wi < windowCount) {
+            lo = windows[wi * 2];
+            hi = windows[wi * 2 + 1];
+          }
+        }
+
+        tHalf[dst] = half;
+        tLo[dst] = lo;
+        tHi[dst] = hi;
+
+        tData[t8] = mot[i3];
+        tData[t8 + 1] = mot[i3 + 1];
+        tData[t8 + 2] = mot[i3 + 2];
+        tData[t8 + 3] = mu[i];
+        tData[t8 + 4] = invSig;
+        tData[t8 + 5] = 0;
+        tData[t8 + 6] = 0;
+        tData[t8 + 7] = 0;
+      }
+      at += n;
+    }
+
+    const gl = this.gl;
+    if (prefixCount < totalCount) {
+      uploadTextureRows(
+        gl,
+        this.geometryTexture,
+        this.geometryLayout,
+        this.geometryData,
+        prefixCount * 3,
+        totalCount * 3,
+        gl.RGBA,
+        gl.FLOAT,
+        `WebGL2 could not upload geometry for ${totalCount} live gaussians`,
+        "The frame was not published; the file is fine, but this page does not have enough available GPU capacity.",
+      );
+
+      uploadTextureRows(
+        gl,
+        this.colourTexture,
+        this.colourLayout,
+        this.colourData,
+        prefixCount,
+        totalCount,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        `WebGL2 could not upload colours for ${totalCount} live gaussians`,
+        "The colour state was not marked current; the file is fine, but this page does not have enough available GPU capacity.",
+      );
+
+      uploadTextureRows(
+        gl,
+        this.temporalTexture,
+        this.temporalLayout,
+        this.temporalData,
+        prefixCount * 2,
+        totalCount * 2,
+        gl.RGBA,
+        gl.FLOAT,
+        `WebGL2 could not upload temporal parameters for ${totalCount} gaussians`,
+        "The frame was not published; the file is fine, but this page does not have enough available GPU capacity.",
+      );
+    }
+
+    this.uploadSHFromChunks(chunks, prefixChunks, prefixCount, totalCount, batch.shDegree);
+
+    this.isTemporal = true;
+    this.frame = null;
+    this.temporalKey = batch.key;
+    this.temporalTime = time;
+    this.temporalCutoff = cutoff;
+    this.temporalTotalCount = totalCount;
+    this.uploadedChunkOffsets = chunks.map((ch) => ch.chunkOffset);
+    this.frameSerial += 1;
+    this.sortedForFrame = -1;
+  }
+
+  ensureShTexture(totalTexels) {
+    const limit = this.maxTextureSize;
+    if (totalTexels > limit * limit) return false;
     const gl = this.gl;
     if (this.shTexture === null || totalTexels > this.shCapacityTexels) {
       const targetTexels = Math.min(limit * limit, Math.max(totalTexels, this.shCapacityTexels * 2));
@@ -444,54 +587,47 @@ export class SplatRenderer {
       const tex = createTexture(gl);
       while (gl.getError() !== gl.NO_ERROR) {}
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA8,
-        layout.width,
-        layout.rows,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        null,
-      );
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, layout.width, layout.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
       if (gl.getError() !== gl.NO_ERROR) {
         gl.deleteTexture(tex);
-        this.activeShDegree = 0;
-        this.activeShCoeffs = 0;
-        this.activeShTexels = 0;
-        return;
+        return false;
       }
       try {
         this.shData = new Uint8Array(layout.texels * 4);
       } catch {
         gl.deleteTexture(tex);
-        this.activeShDegree = 0;
-        this.activeShCoeffs = 0;
-        this.activeShTexels = 0;
-        return;
+        return false;
       }
       if (this.shTexture !== null) gl.deleteTexture(this.shTexture);
       this.shTexture = tex;
       this.shLayout = layout;
       this.shCapacityTexels = layout.texels;
+      // Reallocated texture requires full upload of prefix as well.
+      this.shNeedsFullUpload = true;
+    }
+    return true;
+  }
+
+  uploadSHFromFlat(sh, coeffs, shDegree, count) {
+    if (sh === null || coeffs <= 0 || shDegree <= 0) {
+      this.activeShDegree = 0;
+      this.activeShCoeffs = 0;
+      this.activeShTexels = 0;
+      return;
+    }
+    const bytesPerGaussian = 3 * coeffs;
+    const texelsPerGaussian = Math.ceil(bytesPerGaussian / 4);
+    const totalTexels = count * texelsPerGaussian;
+    this.shNeedsFullUpload = false;
+    if (!this.ensureShTexture(totalTexels)) {
+      this.activeShDegree = 0;
+      this.activeShCoeffs = 0;
+      this.activeShTexels = 0;
+      return;
     }
 
-    const src = frame.sh;
-    const dst = this.shData;
-    const strideBytes = texelsPerGaussian * 4;
-    if (strideBytes === bytesPerGaussian) {
-      dst.set(src.subarray(0, frame.count * bytesPerGaussian));
-    } else {
-      for (let i = 0; i < frame.count; i++) {
-        const sOff = i * bytesPerGaussian;
-        const dOff = i * strideBytes;
-        for (let b = 0; b < bytesPerGaussian; b++) {
-          dst[dOff + b] = src[sOff + b];
-        }
-      }
-    }
-
+    packShRange(this.shData, 0, sh, count, bytesPerGaussian, texelsPerGaussian * 4);
+    const gl = this.gl;
     const shRows = rowsFor(this.shLayout, totalTexels);
     gl.bindTexture(gl.TEXTURE_2D, this.shTexture);
     gl.texSubImage2D(
@@ -503,7 +639,7 @@ export class SplatRenderer {
       shRows.rows,
       gl.RGBA,
       gl.UNSIGNED_BYTE,
-      dst.subarray(0, shRows.rows * shRows.width * 4),
+      this.shData.subarray(0, shRows.rows * shRows.width * 4),
     );
     if (gl.getError() !== gl.NO_ERROR) {
       this.activeShDegree = 0;
@@ -511,22 +647,127 @@ export class SplatRenderer {
       this.activeShTexels = 0;
       return;
     }
-
-    this.activeShDegree = frame.shDegree;
+    this.activeShDegree = shDegree;
     this.activeShCoeffs = coeffs;
     this.activeShTexels = texelsPerGaussian;
   }
 
+  uploadSHFromChunks(chunks, prefixChunks, prefixCount, totalCount, shDegree) {
+    let firstSh = null;
+    for (let c = 0; c < chunks.length; c++) {
+      if (chunks[c].gaussians.count > 0 && chunks[c].sh && chunks[c].sh.degree > 0) {
+        firstSh = chunks[c].sh;
+        break;
+      }
+    }
+    if (firstSh === null || shDegree <= 0) {
+      this.activeShDegree = 0;
+      this.activeShCoeffs = 0;
+      this.activeShTexels = 0;
+      return;
+    }
+
+    const coeffs = firstSh.coefficients;
+    const bytesPerGaussian = 3 * coeffs;
+    const texelsPerGaussian = Math.ceil(bytesPerGaussian / 4);
+    const strideBytes = texelsPerGaussian * 4;
+    const totalTexels = totalCount * texelsPerGaussian;
+
+    this.shNeedsFullUpload = this.activeShDegree !== shDegree || this.activeShCoeffs !== coeffs;
+    if (!this.ensureShTexture(totalTexels)) {
+      this.activeShDegree = 0;
+      this.activeShCoeffs = 0;
+      this.activeShTexels = 0;
+      return;
+    }
+
+    const startChunk = this.shNeedsFullUpload ? 0 : prefixChunks;
+    const startCount = this.shNeedsFullUpload ? 0 : prefixCount;
+    let at = startCount;
+    for (let c = startChunk; c < chunks.length; c++) {
+      const n = chunks[c].gaussians.count;
+      if (n === 0) continue;
+      packShRange(this.shData, at, chunks[c].sh.values, n, bytesPerGaussian, strideBytes);
+      at += n;
+    }
+
+    if (startCount < totalCount) {
+      const gl = this.gl;
+      const firstTexel = startCount * texelsPerGaussian;
+      const startRow = Math.floor(firstTexel / this.shLayout.width);
+      const endRow = Math.max(startRow + 1, Math.ceil(totalTexels / this.shLayout.width));
+      const rowCount = endRow - startRow;
+      gl.bindTexture(gl.TEXTURE_2D, this.shTexture);
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        startRow,
+        this.shLayout.width,
+        rowCount,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        this.shData.subarray(startRow * this.shLayout.width * 4, endRow * this.shLayout.width * 4),
+      );
+      if (gl.getError() !== gl.NO_ERROR) {
+        this.activeShDegree = 0;
+        this.activeShCoeffs = 0;
+        this.activeShTexels = 0;
+        return;
+      }
+    }
+    this.activeShDegree = shDegree;
+    this.activeShCoeffs = coeffs;
+    this.activeShTexels = texelsPerGaussian;
+  }
+
+  ensureTemporalCapacity(count) {
+    if (this.temporalTexture !== null && count <= this.temporalCapacity) return true;
+    const limit = this.maxTextureSize;
+    const target = Math.min(Math.floor((limit * limit) / 2), Math.max(count, TEXTURE_WIDTH, this.temporalCapacity * 2));
+    if (count > target) return false;
+    const layout = layoutFor(target * 2, limit);
+    const gl = this.gl;
+    const tex = createTexture(gl);
+    while (gl.getError() !== gl.NO_ERROR) {}
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, layout.width, layout.rows, 0, gl.RGBA, gl.FLOAT, null);
+    if (gl.getError() !== gl.NO_ERROR) {
+      gl.deleteTexture(tex);
+      return false;
+    }
+    let temporalData, tPos, tMot, tMu, tHalfLife, tWinLo, tWinHi;
+    try {
+      temporalData = new Float32Array(layout.texels * 4);
+      tPos = new Float32Array(target * 3);
+      tMot = new Float32Array(target * 3);
+      tMu = new Float32Array(target);
+      tHalfLife = new Float32Array(target);
+      tWinLo = new Float32Array(target);
+      tWinHi = new Float32Array(target);
+    } catch {
+      gl.deleteTexture(tex);
+      return false;
+    }
+    if (this.temporalTexture !== null) gl.deleteTexture(this.temporalTexture);
+    this.temporalTexture = tex;
+    this.temporalLayout = layout;
+    this.temporalData = temporalData;
+    this.temporalCapacity = target;
+    this.tPos = tPos;
+    this.tMot = tMot;
+    this.tMu = tMu;
+    this.tHalfLife = tHalfLife;
+    this.tWinLo = tWinLo;
+    this.tWinHi = tWinHi;
+    this.uploadedChunkOffsets = [];
+    return true;
+  }
+
   draw(camera) {
     const gl = this.gl;
-    const requestedWidth = Math.max(
-      1,
-      Math.round(this.canvas.clientWidth * devicePixelRatio),
-    );
-    const requestedHeight = Math.max(
-      1,
-      Math.round(this.canvas.clientHeight * devicePixelRatio),
-    );
+    const requestedWidth = Math.max(1, Math.round(this.canvas.clientWidth * devicePixelRatio));
+    const requestedHeight = Math.max(1, Math.round(this.canvas.clientHeight * devicePixelRatio));
     const scale = Math.min(
       1,
       this.maxViewportDims[0] / requestedWidth,
@@ -545,14 +786,16 @@ export class SplatRenderer {
     gl.clearColor(0.06, 0.07, 0.09, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    const frame = this.frame;
-    if (frame === null || frame.count === 0) return;
+    if (!this.isTemporal && (this.frame === null || this.frame.count === 0)) return;
+    if (this.isTemporal && this.temporalTotalCount === 0) return;
 
     const aspect = width / height;
     const view = camera.view();
     const eye = camera.eye();
     const near = Math.max(camera.distance * 0.005, 1e-5);
-    const visible = this.sortBackToFront(frame, view, camera.fovY, aspect, near, camera.version);
+    const visible = this.isTemporal
+      ? this.sortTemporalBackToFront(view, camera.fovY, aspect, near, camera.version)
+      : this.sortBackToFront(this.frame, view, camera.fovY, aspect, near, camera.version);
     if (visible === 0) return;
 
     gl.useProgram(this.program);
@@ -566,6 +809,12 @@ export class SplatRenderer {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.shTexture ?? this.colourTexture);
     gl.uniform1i(this.uniforms.sh, 2);
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.temporalTexture ?? this.geometryTexture);
+    gl.uniform1i(this.uniforms.temporal, 3);
+    gl.uniform1i(this.uniforms.isTemporal, this.isTemporal ? 1 : 0);
+    gl.uniform1f(this.uniforms.time, this.temporalTime);
+    gl.uniform1f(this.uniforms.cutoff, this.temporalCutoff);
     gl.uniform1i(this.uniforms.shDegree, this.activeShDegree);
     gl.uniform1i(this.uniforms.shCoeffs, this.activeShCoeffs);
     gl.uniform1i(this.uniforms.shTexels, this.activeShTexels);
@@ -592,12 +841,95 @@ export class SplatRenderer {
       gl.deleteTexture(this.shTexture);
       this.shTexture = null;
     }
+    if (this.temporalTexture !== null) {
+      gl.deleteTexture(this.temporalTexture);
+      this.temporalTexture = null;
+    }
     this.frame = null;
+    this.isTemporal = false;
   }
 
-  /**
-   * Back-to-front O(N) 16-bit counting sort with view-frustum culling and view/frame caching.
-   */
+  /** Fast O(N) temporal cull + frustum cull + 16-bit counting sort directly on flat arrays. */
+  sortTemporalBackToFront(view, fovY, aspect, near, cameraVersion) {
+    const t = this.temporalTime;
+    if (
+      this.sortedForFrame === this.frameSerial &&
+      this.sortedForCamera === cameraVersion &&
+      this.sortedForAspect === aspect &&
+      this.sortedForTime === t
+    ) {
+      return this.sortedVisible;
+    }
+
+    const count = this.temporalTotalCount;
+    const tPos = this.tPos;
+    const tMot = this.tMot;
+    const tMu = this.tMu;
+    const tHalf = this.tHalfLife;
+    const tLo = this.tWinLo;
+    const tHi = this.tWinHi;
+    const depths = this.depths;
+    const visIndices = this.visIndices;
+
+    const v0 = view[0], v4 = view[4], v8 = view[8], v12 = view[12];
+    const v1 = view[1], v5 = view[5], v9 = view[9], v13 = view[13];
+    const v2 = view[2], v6 = view[6], v10 = view[10], v14 = view[14];
+
+    const tanHalfY = Math.tan(fovY * 0.5) * 1.3;
+    const tanHalfX = tanHalfY * aspect;
+    const pad = Math.max(near * 20.0, 0.5);
+
+    let live = 0;
+    let visible = 0;
+    let minDepth = Infinity;
+    let maxDepth = -Infinity;
+
+    for (let i = 0; i < count; i++) {
+      if (!(tLo[i] <= t && t < tHi[i])) continue;
+      const half = tHalf[i];
+      let x, y, z;
+      const c3 = i * 3;
+      if (half === Infinity) {
+        // Persistent static Gaussian (sigma_t = inf, motion = 0): zero temporal math.
+        x = tPos[c3];
+        y = tPos[c3 + 1];
+        z = tPos[c3 + 2];
+      } else {
+        const dt = t - tMu[i];
+        if (dt > half || dt < -half) continue;
+        x = tPos[c3] + tMot[c3] * dt;
+        y = tPos[c3 + 1] + tMot[c3 + 1] * dt;
+        z = tPos[c3 + 2] + tMot[c3 + 2] * dt;
+      }
+      live += 1;
+
+      const vz = v2 * x + v6 * y + v10 * z + v14;
+      if (!(vz < -near)) continue;
+      const negZ = -vz;
+      const vx = v0 * x + v4 * y + v8 * z + v12;
+      if (Math.abs(vx) > negZ * tanHalfX + pad) continue;
+      const vy = v1 * x + v5 * y + v9 * z + v13;
+      if (Math.abs(vy) > negZ * tanHalfY + pad) continue;
+
+      depths[visible] = vz;
+      visIndices[visible] = i;
+      if (vz < minDepth) minDepth = vz;
+      if (vz > maxDepth) maxDepth = vz;
+      visible += 1;
+    }
+
+    this.liveCount = live;
+    this.finishBucketSortAndUpload(visible, minDepth, maxDepth);
+
+    this.sortedForFrame = this.frameSerial;
+    this.sortedForCamera = cameraVersion;
+    this.sortedForAspect = aspect;
+    this.sortedForTime = t;
+    this.sortedVisible = visible;
+    return visible;
+  }
+
+  /** Back-to-front O(N) 16-bit counting sort for single-instant Frame mode. */
   sortBackToFront(frame, view, fovY, aspect, near, cameraVersion) {
     if (
       this.sortedForFrame === this.frameSerial &&
@@ -611,7 +943,6 @@ export class SplatRenderer {
     const count = frame.count;
     const depths = this.depths;
     const visIndices = this.visIndices;
-    const order = this.order;
 
     const v0 = view[0], v4 = view[4], v8 = view[8], v12 = view[12];
     const v1 = view[1], v5 = view[5], v9 = view[9], v13 = view[13];
@@ -619,7 +950,6 @@ export class SplatRenderer {
 
     const tanHalfY = Math.tan(fovY * 0.5) * 1.3;
     const tanHalfX = tanHalfY * aspect;
-    // Generous world-space pad so large splats near frustum edges do not pop.
     const pad = Math.max(near * 20.0, 0.5);
 
     let visible = 0;
@@ -646,6 +976,20 @@ export class SplatRenderer {
       visible += 1;
     }
 
+    this.finishBucketSortAndUpload(visible, minDepth, maxDepth);
+
+    this.sortedForFrame = this.frameSerial;
+    this.sortedForCamera = cameraVersion;
+    this.sortedForAspect = aspect;
+    this.sortedVisible = visible;
+    return visible;
+  }
+
+  finishBucketSortAndUpload(visible, minDepth, maxDepth) {
+    const order = this.order;
+    const visIndices = this.visIndices;
+    const depths = this.depths;
+
     if (visible > 1) {
       const range = maxDepth - minDepth;
       if (range <= 1e-9) {
@@ -662,7 +1006,6 @@ export class SplatRenderer {
           keys[k] = b;
           counts[b] += 1;
         }
-        // Prefix sum (ascending camera-space z = farthest first).
         let acc = 0;
         for (let b = 0; b < SORT_BUCKETS; b++) {
           const c = counts[b];
@@ -693,12 +1036,6 @@ export class SplatRenderer {
           "The file is fine, but this page does not have enough available GPU capacity.",
       );
     }
-
-    this.sortedForFrame = this.frameSerial;
-    this.sortedForCamera = cameraVersion;
-    this.sortedForAspect = aspect;
-    this.sortedVisible = visible;
-    return visible;
   }
 
   ensureCapacity(count) {
@@ -713,10 +1050,7 @@ export class SplatRenderer {
           `not draw it. A renderer that tiles its data across several textures would.`,
       );
     }
-    let capacity = Math.min(
-      supported,
-      Math.max(count, TEXTURE_WIDTH, this.capacity * 2),
-    );
+    let capacity = Math.min(supported, Math.max(count, TEXTURE_WIDTH, this.capacity * 2));
     const gl = this.gl;
     let allocation = allocateCapacity(gl, capacity, limit);
     if ((allocation.error !== gl.NO_ERROR || allocation.stagingError) && capacity !== count) {
@@ -754,7 +1088,103 @@ export class SplatRenderer {
     this.visIndices = allocation.visIndices;
     this.bucketKeys = allocation.bucketKeys;
     this.capacity = capacity;
+    this.uploadedChunkOffsets = [];
     this.sortedForFrame = -1;
+  }
+}
+
+function packGeometryAndColorRange(geometry, colours, dstOffset, centers, scales, rotations, fcolors, count) {
+  for (let i = 0; i < count; i++) {
+    const dst = dstOffset + i;
+    const at = dst * 12;
+    const c3 = i * 3;
+    const c4 = i * 4;
+    const d4 = dst * 4;
+
+    geometry[at] = centers[c3];
+    geometry[at + 1] = centers[c3 + 1];
+    geometry[at + 2] = centers[c3 + 2];
+    geometry[at + 3] = fcolors[c4 + 3];
+
+    const qx = rotations[c4];
+    const qy = rotations[c4 + 1];
+    const qz = rotations[c4 + 2];
+    const qw = rotations[c4 + 3];
+    const r00 = 1 - 2 * (qy * qy + qz * qz);
+    const r10 = 2 * (qx * qy + qw * qz);
+    const r20 = 2 * (qx * qz - qw * qy);
+    const r01 = 2 * (qx * qy - qw * qz);
+    const r11 = 1 - 2 * (qx * qx + qz * qz);
+    const r21 = 2 * (qy * qz + qw * qx);
+    const r02 = 2 * (qx * qz + qw * qy);
+    const r12 = 2 * (qy * qz - qw * qx);
+    const r22 = 1 - 2 * (qx * qx + qy * qy);
+
+    const sx = scales[c3];
+    const sy = scales[c3 + 1];
+    const sz = scales[c3 + 2];
+
+    const m00 = r00 * sx, m10 = r10 * sx, m20 = r20 * sx;
+    const m01 = r01 * sy, m11 = r11 * sy, m21 = r21 * sy;
+    const m02 = r02 * sz, m12 = r12 * sz, m22 = r22 * sz;
+
+    geometry[at + 4] = m00 * m00 + m01 * m01 + m02 * m02;
+    geometry[at + 5] = m00 * m10 + m01 * m11 + m02 * m12;
+    geometry[at + 6] = m00 * m20 + m01 * m21 + m02 * m22;
+    geometry[at + 7] = 0;
+    geometry[at + 8] = m10 * m10 + m11 * m11 + m12 * m12;
+    geometry[at + 9] = m10 * m20 + m11 * m21 + m12 * m22;
+    geometry[at + 10] = m20 * m20 + m21 * m21 + m22 * m22;
+    geometry[at + 11] = 0;
+
+    const cr = fcolors[c4];
+    const cg = fcolors[c4 + 1];
+    const cb = fcolors[c4 + 2];
+    colours[d4] = cr <= 0 ? 0 : cr >= 1 ? 255 : (cr * 255 + 0.5) | 0;
+    colours[d4 + 1] = cg <= 0 ? 0 : cg >= 1 ? 255 : (cg * 255 + 0.5) | 0;
+    colours[d4 + 2] = cb <= 0 ? 0 : cb >= 1 ? 255 : (cb * 255 + 0.5) | 0;
+    colours[d4 + 3] = 255;
+  }
+}
+
+function packShRange(dst, dstGaussianOffset, src, count, bytesPerGaussian, strideBytes) {
+  if (strideBytes === bytesPerGaussian) {
+    dst.set(src.subarray(0, count * bytesPerGaussian), dstGaussianOffset * strideBytes);
+  } else {
+    for (let i = 0; i < count; i++) {
+      const sOff = i * bytesPerGaussian;
+      const dOff = (dstGaussianOffset + i) * strideBytes;
+      for (let b = 0; b < bytesPerGaussian; b++) {
+        dst[dOff + b] = src[sOff + b];
+      }
+    }
+  }
+}
+
+function uploadTextureRows(gl, texture, layout, data, firstTexel, lastTexel, format, type, errPrefix, errSuffix) {
+  const startRow = Math.floor(firstTexel / layout.width);
+  const endRow = Math.max(startRow + 1, Math.ceil(lastTexel / layout.width));
+  const rowCount = endRow - startRow;
+  while (gl.getError() !== gl.NO_ERROR) {}
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texSubImage2D(
+    gl.TEXTURE_2D,
+    0,
+    0,
+    startRow,
+    layout.width,
+    rowCount,
+    format,
+    type,
+    data.subarray(startRow * layout.width * 4, endRow * layout.width * 4),
+  );
+  const uploadError = gl.getError();
+  if (uploadError !== gl.NO_ERROR) {
+    const why =
+      uploadError === gl.OUT_OF_MEMORY
+        ? "the device reported OUT_OF_MEMORY"
+        : `WebGL reported error 0x${uploadError.toString(16)}`;
+    throw new RendererCapabilityError(`${errPrefix}: ${why}. ${errSuffix}`);
   }
 }
 
@@ -765,30 +1195,10 @@ function allocateCapacity(gl, capacity, limit) {
   const colourTexture = createTexture(gl);
   while (gl.getError() !== gl.NO_ERROR) {}
   gl.bindTexture(gl.TEXTURE_2D, geometryTexture);
-  gl.texImage2D(
-    gl.TEXTURE_2D,
-    0,
-    gl.RGBA32F,
-    geometryLayout.width,
-    geometryLayout.rows,
-    0,
-    gl.RGBA,
-    gl.FLOAT,
-    null,
-  );
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, geometryLayout.width, geometryLayout.rows, 0, gl.RGBA, gl.FLOAT, null);
   let error = gl.getError();
   gl.bindTexture(gl.TEXTURE_2D, colourTexture);
-  gl.texImage2D(
-    gl.TEXTURE_2D,
-    0,
-    gl.RGBA8,
-    colourLayout.width,
-    colourLayout.rows,
-    0,
-    gl.RGBA,
-    gl.UNSIGNED_BYTE,
-    null,
-  );
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, colourLayout.width, colourLayout.rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
   const colourError = gl.getError();
   if (error === gl.NO_ERROR) error = colourError;
   if (error !== gl.NO_ERROR) {
@@ -796,12 +1206,7 @@ function allocateCapacity(gl, capacity, limit) {
     gl.deleteTexture(colourTexture);
     return { error };
   }
-  let geometryData;
-  let colourData;
-  let depths;
-  let order;
-  let visIndices;
-  let bucketKeys;
+  let geometryData, colourData, depths, order, visIndices, bucketKeys;
   try {
     geometryData = new Float32Array(geometryLayout.texels * 4);
     colourData = new Uint8Array(colourLayout.texels * 4);

@@ -87,7 +87,7 @@ import {
 const MAX_HEADER_RECORD_BYTES = 64 * 1024 * 1024;
 
 /** Decoded chunks kept on the indexed path. Bounds the memory a long scrub can reach. */
-const CHUNK_CACHE_LIMIT = 64;
+const CHUNK_CACHE_LIMIT = 128;
 
 /** Longest the optional streamed-index visibility check may delay a usable scene. */
 const CHUNK_GATE_TIMEOUT_MS = 1_500;
@@ -136,6 +136,29 @@ export async function frameAtWithin(playable, wanted, timeoutMs = FRAME_READ_TIM
   });
   try {
     return await Promise.race([Promise.resolve().then(() => playable.frameAt(wanted)), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Read one GPU temporal chunk batch with the same fixed liveness bound. */
+export async function temporalBatchWithin(playable, wanted, timeoutMs = FRAME_READ_TIMEOUT_MS) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new ViewerLimitError(
+          `frame at ${wanted} s did not settle within ${timeoutMs / 1000} seconds; ` +
+            "playback stopped rather than retaining an unbounded pending read",
+        ),
+      );
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => playable.temporalBatchAt(wanted)),
+      timeout,
+    ]);
   } finally {
     clearTimeout(timer);
   }
@@ -280,8 +303,10 @@ function indexedPlayable(decoder, source, notes) {
   const { header } = decoder;
   const cutoff = effectiveCutoff(header);
   const chunks = new Map();
+  const inFlightChunks = new Map();
   let assembled = { key: null, set: null };
   let objectsPromise = null;
+  let hasObjectTracks = null;
   let duplicateIndex = null;
   const offsets = new Map();
   for (let position = 0; position < decoder.index.length; position++) {
@@ -300,38 +325,41 @@ function indexedPlayable(decoder, source, notes) {
   // Object-layer records live outside Chunk ranges and are deliberately deferred by the
   // indexed decoder. Fetch them only when the first frame is requested, then reuse the
   // checked layer for every instant.
-  const objects = () => (objectsPromise ??= decoder.readObjects());
+  const objects = () =>
+    (objectsPromise ??= decoder.readObjects().then((objs) => {
+      hasObjectTracks = objs !== null && !objs.isEmpty;
+      return objs;
+    }));
+
+  async function readChunkEntry(entry) {
+    const cached = chunks.get(entry.chunkOffset);
+    if (cached !== undefined) return cached;
+    const decoded = await decoder.readChunk(entry, { maxShBand: MAX_SH_DEGREE });
+    const decodedDegree = decoded.sh?.degree ?? 0;
+    if (decoded.gaussians.count > 0 && decodedDegree !== header.shDegree) {
+      throw new MalformedFile(
+        `Chunk at byte ${entry.chunkOffset} decodes SH degree ${decodedDegree}, ` +
+          `but the Header declares SH degree ${header.shDegree}`,
+      );
+    }
+    // Attach chunkOffset identity for GPU prefix-cache matching.
+    decoded.chunkOffset = entry.chunkOffset;
+    chunks.set(entry.chunkOffset, decoded);
+    if (chunks.size > CHUNK_CACHE_LIMIT) {
+      chunks.delete(chunks.keys().next().value);
+    }
+    return decoded;
+  }
 
   async function setFor(t) {
-    // Defer this file verdict until frameAt so IndexedDecoder.open remains an indexed
-    // success rather than letting openGaussianBirth reinterpret it as an absent index and
-    // silently fall back to streaming.
     if (duplicateIndex !== null) throw duplicateIndex;
-    // The normative seek rule, and the whole of it. `chunksForTime` is `t0 <= t < t1`.
     const entries = decoder.chunksForTime(t);
     const key = entries.map((entry) => entry.chunkOffset).join(",");
     if (assembled.key === key) return assembled.set;
 
     const decoded = [];
     for (const entry of entries) {
-      let chunk = chunks.get(entry.chunkOffset);
-      if (chunk === undefined) {
-        // Decode every physical band before comparing with the Header. Applying
-        // maxShBand first would make a degree-2 Chunk look like degree 1 and accept its
-        // undeclared extra records. The format's degree ceiling keeps this read bounded.
-        chunk = await decoder.readChunk(entry, { maxShBand: MAX_SH_DEGREE });
-        const decodedDegree = chunk.sh?.degree ?? 0;
-        if (chunk.gaussians.count > 0 && decodedDegree !== header.shDegree) {
-          throw new MalformedFile(
-            `Chunk at byte ${entry.chunkOffset} decodes SH degree ${decodedDegree}, ` +
-              `but the Header declares SH degree ${header.shDegree}`,
-          );
-        }
-        chunks.set(entry.chunkOffset, chunk);
-        if (chunks.size > CHUNK_CACHE_LIMIT)
-          chunks.delete(chunks.keys().next().value);
-      }
-      decoded.push(chunk);
+      decoded.push(await readChunkEntry(entry));
     }
     const set = assembleGaussians(
       decoded.map((chunk) => chunk.gaussians),
@@ -343,15 +371,70 @@ function indexedPlayable(decoder, source, notes) {
     return set;
   }
 
+  function makeBatch(entries, decoded) {
+    const key = entries.map((entry) => entry.chunkOffset).join(",");
+    return {
+      key,
+      chunks: decoded,
+      windows: decoder.windows,
+      shDegree: header.shDegree,
+      cutoff,
+    };
+  }
+
+  function temporalBatchSync(t) {
+    if (duplicateIndex !== null || hasObjectTracks !== false) return null;
+    const entries = decoder.chunksForTime(t);
+    const decoded = new Array(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+      const chunk = chunks.get(entries[i].chunkOffset);
+      if (chunk === undefined) return null;
+      decoded[i] = chunk;
+    }
+    return makeBatch(entries, decoded);
+  }
+
+  async function temporalBatchAt(t) {
+    if (duplicateIndex !== null) throw duplicateIndex;
+    const objs = await objects();
+    if (objs !== null && !objs.isEmpty) return null;
+    const entries = decoder.chunksForTime(t);
+    const decoded = new Array(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+      decoded[i] = await readChunkEntry(entries[i]);
+    }
+    return makeBatch(entries, decoded);
+  }
+
+  function prefetchAt(t) {
+    if (duplicateIndex !== null || hasObjectTracks !== false) return;
+    const entries = decoder.chunksForTime(t);
+    for (const entry of entries) {
+      if (!chunks.has(entry.chunkOffset) && !inFlightChunks.has(entry.chunkOffset)) {
+        const p = (async () => {
+          try {
+            await readChunkEntry(entry);
+          } catch {
+            // Best-effort lookahead prefetch; foreground reads report real errors.
+          } finally {
+            inFlightChunks.delete(entry.chunkOffset);
+          }
+        })();
+        inFlightChunks.set(entry.chunkOffset, p);
+      }
+    }
+  }
+
   return {
     readMode: "indexed",
     header,
     statistics: decoder.statistics,
     duration: header.durationSec,
-    // Every gaussian in the assembled set came from a chunk covering `t`, so §5.5's
-    // "invisible outside its interval" is already satisfied by which chunks were read.
     frameAt: async (t) =>
       frameFromSet(await setFor(t), await objects(), t, cutoff, null),
+    temporalBatchSync,
+    temporalBatchAt,
+    prefetchAt,
     intervalsAt: (t) =>
       decoder.chunksForTime(t).map(({ t0, t1 }) => ({ t0, t1 })),
     transfer: () => transferOf(source),

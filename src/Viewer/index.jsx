@@ -23,6 +23,7 @@ import {
   effectiveCutoff,
   frameAtWithin,
   openScene,
+  temporalBatchWithin,
 } from "./openScene.js";
 import { RendererCapabilityError, SplatRenderer } from "./renderer.js";
 import styles from "./styles.module.css";
@@ -88,7 +89,13 @@ export default function Viewer() {
   const [setupFailed, setSetupFailed] = useState(false);
   /** Non-null while the visitor is dragging the scrubber, so the readout cannot fight it. */
   const [scrub, setScrub] = useState(null);
-  const [readout, setReadout] = useState({ time: 0, count: 0, intervals: [], transfer: null });
+  const [readout, setReadout] = useState({
+    time: 0,
+    count: 0,
+    intervals: [],
+    transfer: null,
+    fps: 0,
+  });
 
   // --- the render loop -----------------------------------------------------
 
@@ -122,6 +129,9 @@ export default function Viewer() {
     let contextIsLost = false;
     let previous = performance.now();
     let lastReadout = 0;
+    let fpsFrames = 0;
+    let fpsWindowStart = previous;
+    let measuredFps = 0;
     /**
      * The current frame request, if any. Both parts of its identity matter: `serial`
      * changes when the visitor opens another resource, while `generation` changes when
@@ -340,37 +350,68 @@ export default function Viewer() {
         // A request owned by an older open or a lost context does not occupy this slot.
         if (!pendingCurrent && playback.rendered !== playback.time) {
           const wanted = playback.time;
-          const targetRenderer = renderer;
-          const token = beginFrame(playback, playable, wanted, targetRenderer);
-          frameAtWithin(playable, wanted)
-            .then((frame) => {
-              releaseFrame(token);
-              const current = playbackRef.current;
-              if (!frameIsCurrent(token) || current.time !== wanted) return;
-              current.rendered = wanted;
-              targetRenderer.setFrame(frame);
-            })
-            .catch((failure) => {
-              const release = releaseFrame(token);
-              const current = playbackRef.current;
-              // A fulfilled old instant is stale after a coalesced seek. A timeout from
-              // either the superseded request or its replacement is different: that
-              // uncancellable transport remains stranded, so ignoring it would allow
-              // later scrubs to accumulate more. Retire the playable whatever time is
-              // now wanted; the release disposition preserves the old token's authority.
-              if (
-                !frameFailureIsCurrent(token, failure, release) ||
-                (current.time !== wanted && !(failure instanceof ViewerLimitError))
-              )
-                return;
-              current.playable = null;
-              current.playing = false;
-              targetRenderer.clear();
+          // Synchronous GPU temporal fast path: when all chunks covering `wanted` are
+          // cached and there are no Object Tracks, update GPU time immediately in this
+          // animation frame (zero async frame-skipping, zero texture re-upload).
+          const syncBatch = playable.temporalBatchSync?.(wanted) ?? null;
+          if (syncBatch !== null) {
+            try {
+              renderer.setTemporalBatch(syncBatch, wanted);
+              playback.rendered = wanted;
+            } catch (failure) {
+              playback.playable = null;
+              playback.playing = false;
+              renderer.clear();
               setPlaying(false);
               setDecodeFailed(true);
               fileFailureRef.current = failure;
-              setError(setupFailureRef.current ?? failure);
-            });
+              setError(failure);
+            }
+          } else {
+            const targetRenderer = renderer;
+            const token = beginFrame(playback, playable, wanted, targetRenderer);
+            const request = playable.temporalBatchAt
+              ? temporalBatchWithin(playable, wanted).then((batch) =>
+                  batch !== null
+                    ? { kind: "temporal", value: batch }
+                    : frameAtWithin(playable, wanted).then((frame) => ({
+                        kind: "frame",
+                        value: frame,
+                      })),
+                )
+              : frameAtWithin(playable, wanted).then((frame) => ({
+                  kind: "frame",
+                  value: frame,
+                }));
+            request
+              .then((res) => {
+                releaseFrame(token);
+                const current = playbackRef.current;
+                if (!frameIsCurrent(token) || current.time !== wanted) return;
+                current.rendered = wanted;
+                if (res.kind === "temporal") {
+                  targetRenderer.setTemporalBatch(res.value, wanted);
+                } else {
+                  targetRenderer.setFrame(res.value);
+                }
+              })
+              .catch((failure) => {
+                const release = releaseFrame(token);
+                const current = playbackRef.current;
+                if (
+                  !frameFailureIsCurrent(token, failure, release) ||
+                  (current.time !== wanted && !(failure instanceof ViewerLimitError))
+                )
+                  return;
+                current.playable = null;
+                current.playing = false;
+                targetRenderer.clear();
+                setPlaying(false);
+                setDecodeFailed(true);
+                fileFailureRef.current = failure;
+                setError(setupFailureRef.current ?? failure);
+              });
+          }
         }
       }
 
@@ -389,6 +430,14 @@ export default function Viewer() {
         setError(failure);
       }
 
+      fpsFrames += 1;
+      const fpsElapsed = now - fpsWindowStart;
+      if (fpsElapsed >= 350) {
+        measuredFps = Math.round((fpsFrames * 1000) / fpsElapsed);
+        fpsFrames = 0;
+        fpsWindowStart = now;
+      }
+
       if (now - lastReadout > READOUT_INTERVAL) {
         lastReadout = now;
         const displayedPlayable = playback.playable;
@@ -398,6 +447,7 @@ export default function Viewer() {
           intervals:
             displayedPlayable === null ? [] : displayedPlayable.intervalsAt(playback.time),
           transfer: displayedPlayable === null ? null : displayedPlayable.transfer(),
+          fps: measuredFps,
         });
       }
       requestAnimationFrame(tick);
@@ -538,6 +588,24 @@ export default function Viewer() {
       transportAbort,
     );
   }, [open, url]);
+
+  // Support deep links like ?url=...&up=z for one-click scene inspection.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const upParam = params.get("up");
+    if (upParam === "y" || upParam === "z") setUpAxis(upParam);
+    const urlParam = params.get("url");
+    if (urlParam && urlParam.trim() !== "") {
+      const trimmed = urlParam.trim();
+      setUrl(trimmed);
+      const transportAbort = new AbortController();
+      open(
+        new HttpRangeReadable(trimmed, { init: { signal: transportAbort.signal } }),
+        `${trimmed} — read by byte range from your browser`,
+        transportAbort,
+      );
+    }
+  }, [open]);
 
   // --- pointer camera ------------------------------------------------------
 
@@ -705,6 +773,7 @@ export default function Viewer() {
         <span className={styles.clock}>
           {readout.time.toFixed(3)} / {duration.toFixed(3)} s
         </span>
+        {readout.fps > 0 && <span className={styles.clock}>{readout.fps} fps</span>}
         <label className={styles.toggle}>
           <input
             type="checkbox"
