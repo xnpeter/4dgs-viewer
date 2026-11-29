@@ -27,6 +27,7 @@ uniform sampler2D u_temporal;
 uniform int u_isTemporal;
 uniform float u_time;
 uniform float u_cutoff;
+uniform int u_applySrgb;
 uniform int u_shDegree;
 uniform int u_shCoeffs;
 uniform int u_shTexels;
@@ -181,9 +182,11 @@ void main() {
   gl_Position = vec4(clip.xy + offsetPixels * 2.0 / u_viewport * clip.w, clip.z, clip.w);
 
   vec3 dc = texelFetch(u_colour, texelAt(textureSize(u_colour, 0).x, gaussian), 0).rgb;
-  vec3 lin = clamp(evalSH(gaussian, worldPos, dc), 0.0, 1.0);
-  vec3 srgb = vec3(linearToSrgb(lin.r), linearToSrgb(lin.g), linearToSrgb(lin.b));
-  v_colour = vec4(srgb, alpha * giantFade);
+  vec3 col = clamp(evalSH(gaussian, worldPos, dc), 0.0, 1.0);
+  vec3 outRgb = u_applySrgb != 0
+    ? vec3(linearToSrgb(col.r), linearToSrgb(col.g), linearToSrgb(col.b))
+    : col;
+  v_colour = vec4(outRgb, alpha * giantFade);
   v_offset = a_corner * ${QUAD_RADIUS.toFixed(1)};
 }
 `;
@@ -238,6 +241,7 @@ export class SplatRenderer {
       isTemporal: gl.getUniformLocation(this.program, "u_isTemporal"),
       time: gl.getUniformLocation(this.program, "u_time"),
       cutoff: gl.getUniformLocation(this.program, "u_cutoff"),
+      applySrgb: gl.getUniformLocation(this.program, "u_applySrgb"),
       shDegree: gl.getUniformLocation(this.program, "u_shDegree"),
       shCoeffs: gl.getUniformLocation(this.program, "u_shCoeffs"),
       shTexels: gl.getUniformLocation(this.program, "u_shTexels"),
@@ -277,6 +281,7 @@ export class SplatRenderer {
     this.activeShDegree = 0;
     this.activeShCoeffs = 0;
     this.activeShTexels = 0;
+    this.applySrgb = false;
 
     // Lazily allocated GPU temporal buffers (only created when GPU temporal mode is used).
     this.temporalTexture = null;
@@ -815,6 +820,7 @@ export class SplatRenderer {
     gl.uniform1i(this.uniforms.isTemporal, this.isTemporal ? 1 : 0);
     gl.uniform1f(this.uniforms.time, this.temporalTime);
     gl.uniform1f(this.uniforms.cutoff, this.temporalCutoff);
+    gl.uniform1i(this.uniforms.applySrgb, this.applySrgb ? 1 : 0);
     gl.uniform1i(this.uniforms.shDegree, this.activeShDegree);
     gl.uniform1i(this.uniforms.shCoeffs, this.activeShCoeffs);
     gl.uniform1i(this.uniforms.shTexels, this.activeShTexels);

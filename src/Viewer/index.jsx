@@ -75,6 +75,7 @@ export default function Viewer() {
   const [dragging, setDragging] = useState(false);
   const [url, setUrl] = useState("");
   const [upAxis, setUpAxis] = useState("y");
+  const [colorSpace, setColorSpace] = useState("srgb");
   const [playing, setPlaying] = useState(false);
   const [loop, setLoop] = useState(true);
   /**
@@ -475,6 +476,12 @@ export default function Viewer() {
     }
   }, [upAxis]);
 
+  useEffect(() => {
+    if (rendererRef.current !== null) {
+      rendererRef.current.applySrgb = colorSpace === "linear";
+    }
+  }, [colorSpace]);
+
   // --- opening a file ------------------------------------------------------
 
   const open = useCallback(async (readable, label, transportAbort = null) => {
@@ -787,6 +794,13 @@ export default function Viewer() {
           <select value={upAxis} onChange={(event) => setUpAxis(event.target.value)}>
             <option value="y">Y</option>
             <option value="z">Z</option>
+          </select>
+        </label>
+        <label className={styles.toggle}>
+          Color{" "}
+          <select value={colorSpace} onChange={(event) => setColorSpace(event.target.value)}>
+            <option value="srgb">sRGB (3DGS)</option>
+            <option value="linear">Linear → sRGB</option>
           </select>
         </label>
       </div>
