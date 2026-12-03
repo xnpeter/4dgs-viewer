@@ -3,9 +3,9 @@
  *
  * Optimizations while preserving exact spec semantics:
  * - GPU-side 4D temporal evaluation: `pos + motion*(t - mu_t)` & `alpha * exp(-0.5*((t-mu_t)/sigma_t)^2)`
- *   evaluated directly in the vertex shader via `u_time` uniform (zero texture uploads per playback frame!)
- * - Static chunk prefix reuse: persistent static root chunks stay resident in GPU memory across
- *   leaf-chunk transitions; only changing tail chunks are packed and uploaded via partial texSubImage2D
+ *   evaluated directly in the vertex shader via the `u_time` uniform
+ * - Ahead-of-playback chunk uploads with bounded GPU residency for large indexed scenes
+ * - Prefix reuse for temporal batches outside that cache
  * - GPU-side spherical harmonics (SH1-SH3) evaluated in the vertex shader
  * - 16-bit O(N) counting sort with view-frustum culling and camera/time sort caching
  * - Allocation-free covariance packing & near-eye giant-splat fade/cull guard
@@ -15,6 +15,9 @@ const TEXTURE_WIDTH = 1024;
 const QUAD_RADIUS = 3.0;
 const DILATION = 0.3;
 const SORT_BUCKETS = 65536;
+// Allow room for the next chunks while the current ones are still drawn.
+const MAX_TEMPORAL_CACHE_HEADROOM = 500_000;
+const TEMPORAL_UPLOAD_SLICE = 32_768;
 
 const VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -302,6 +305,8 @@ export class SplatRenderer {
     this.temporalTotalCount = 0;
     this.liveCount = 0;
     this.uploadedChunkOffsets = [];
+    this.temporalCache = null;
+    this.temporalRanges = [];
 
     this.maxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     this.maxViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
@@ -333,6 +338,8 @@ export class SplatRenderer {
     this.temporalTotalCount = 0;
     this.liveCount = 0;
     this.uploadedChunkOffsets = [];
+    this.temporalCache = null;
+    this.temporalRanges = [];
     this.frameSerial += 1;
     this.sortedForFrame = -1;
     this.sortedVisible = 0;
@@ -347,6 +354,8 @@ export class SplatRenderer {
     this.isTemporal = false;
     this.temporalKey = null;
     this.uploadedChunkOffsets = [];
+    this.temporalCache = null;
+    this.temporalRanges = [];
 
     if (frame.count > 0) this.ensureCapacity(frame.count);
 
@@ -417,6 +426,11 @@ export class SplatRenderer {
       return;
     }
 
+    if (this.temporalCache !== null) {
+      this.setCachedTemporalBatch(batch, time);
+      return;
+    }
+
     const chunks = batch.chunks;
     let totalCount = 0;
     for (let c = 0; c < chunks.length; c++) totalCount += chunks[c].gaussians.count;
@@ -451,123 +465,15 @@ export class SplatRenderer {
       prefixChunks += 1;
     }
 
-    const windows = batch.windows;
-    const windowCount = windows ? windows.length >>> 1 : 0;
-    const cutoff = batch.cutoff;
-    const supportK = cutoff > 0 && cutoff < 1 ? Math.sqrt(-2.0 * Math.log(cutoff)) : 100.0;
-
-    // Pack ONLY the tail chunks [prefixChunks .. chunks.length).
+    const supportK = temporalSupport(batch.cutoff);
     let at = prefixCount;
     for (let c = prefixChunks; c < chunks.length; c++) {
       const g = chunks[c].gaussians;
-      const n = g.count;
-      if (n === 0) continue;
-
-      packGeometryAndColorRange(
-        this.geometryData,
-        this.colourData,
-        at,
-        g.positions,
-        g.scales,
-        g.rotations,
-        g.colors,
-        n,
-      );
-
-      const tData = this.temporalData;
-      const tPos = this.tPos;
-      const tMot = this.tMot;
-      const tMu = this.tMu;
-      const tHalf = this.tHalfLife;
-      const tLo = this.tWinLo;
-      const tHi = this.tWinHi;
-
-      const pos = g.positions;
-      const mot = g.motions;
-      const mu = g.muT;
-      const sig = g.sigmaT;
-      const winIdx = g.windowIndex;
-
-      tPos.set(pos.subarray(0, n * 3), at * 3);
-      tMot.set(mot.subarray(0, n * 3), at * 3);
-      tMu.set(mu.subarray(0, n), at);
-
-      for (let i = 0; i < n; i++) {
-        const dst = at + i;
-        const i3 = i * 3;
-        const t8 = dst * 8;
-        const sVal = sig[i];
-        const finite = Number.isFinite(sVal);
-        const invSig = finite ? (sVal > 0 ? 1.0 / sVal : 1e30) : 0.0;
-        const half = finite ? (sVal > 0 ? supportK * sVal : 0.0) : Infinity;
-
-        let lo = -Infinity;
-        let hi = Infinity;
-        if (windowCount > 0 && winIdx) {
-          const wi = winIdx[i];
-          if (wi < windowCount) {
-            lo = windows[wi * 2];
-            hi = windows[wi * 2 + 1];
-          }
-        }
-
-        tHalf[dst] = half;
-        tLo[dst] = lo;
-        tHi[dst] = hi;
-
-        tData[t8] = mot[i3];
-        tData[t8 + 1] = mot[i3 + 1];
-        tData[t8 + 2] = mot[i3 + 2];
-        tData[t8 + 3] = mu[i];
-        tData[t8 + 4] = invSig;
-        tData[t8 + 5] = 0;
-        tData[t8 + 6] = 0;
-        tData[t8 + 7] = 0;
-      }
-      at += n;
+      this.packTemporalChunk(g, batch.windows, supportK, at, 0, g.count);
+      at += g.count;
     }
 
-    const gl = this.gl;
-    if (prefixCount < totalCount) {
-      uploadTextureRows(
-        gl,
-        this.geometryTexture,
-        this.geometryLayout,
-        this.geometryData,
-        prefixCount * 3,
-        totalCount * 3,
-        gl.RGBA,
-        gl.FLOAT,
-        `WebGL2 could not upload geometry for ${totalCount} live gaussians`,
-        "The frame was not published; the file is fine, but this page does not have enough available GPU capacity.",
-      );
-
-      uploadTextureRows(
-        gl,
-        this.colourTexture,
-        this.colourLayout,
-        this.colourData,
-        prefixCount,
-        totalCount,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        `WebGL2 could not upload colours for ${totalCount} live gaussians`,
-        "The colour state was not marked current; the file is fine, but this page does not have enough available GPU capacity.",
-      );
-
-      uploadTextureRows(
-        gl,
-        this.temporalTexture,
-        this.temporalLayout,
-        this.temporalData,
-        prefixCount * 2,
-        totalCount * 2,
-        gl.RGBA,
-        gl.FLOAT,
-        `WebGL2 could not upload temporal parameters for ${totalCount} gaussians`,
-        "The frame was not published; the file is fine, but this page does not have enough available GPU capacity.",
-      );
-    }
+    if (prefixCount < totalCount) this.uploadTemporalRange(prefixCount, totalCount);
 
     this.uploadSHFromChunks(chunks, prefixChunks, prefixCount, totalCount, batch.shDegree);
 
@@ -575,19 +481,218 @@ export class SplatRenderer {
     this.frame = null;
     this.temporalKey = batch.key;
     this.temporalTime = time;
-    this.temporalCutoff = cutoff;
+    this.temporalCutoff = batch.cutoff;
     this.temporalTotalCount = totalCount;
+    this.temporalRanges = [{ start: 0, end: totalCount }];
     this.uploadedChunkOffsets = chunks.map((ch) => ch.chunkOffset);
     this.frameSerial += 1;
     this.sortedForFrame = -1;
   }
 
-  ensureShTexture(totalTexels) {
+  /** Prepare a bounded GPU cache once, while the scene is opening. */
+  setTemporalLanding(batch, time, liveCount) {
+    const coefficients = batch.shDegree * (batch.shDegree + 2);
+    const shTexels = Math.ceil(3 * coefficients / 4);
+    const peak = batch.maxBatchCount;
+    const limit = Math.floor(this.maxTextureSize ** 2 / Math.max(3, shTexels));
+    const capacity = Math.min(limit, peak + Math.min(MAX_TEMPORAL_CACHE_HEADROOM, Math.ceil(peak / 2)));
+    if (capacity <= peak || !batch.chunks.some((chunk) => chunk.gaussians.count > 0)) return false;
+
+    try {
+      this.ensureCapacity(capacity, true);
+      if (!this.ensureTemporalCapacity(capacity, true)) return false;
+      if (shTexels > 0 && !this.ensureShTexture(capacity * shTexels, true)) return false;
+
+      this.temporalCache = {
+        capacity,
+        slots: new Map(),
+        active: new Set(),
+        windows: batch.windows,
+        supportK: temporalSupport(batch.cutoff),
+        shTexels,
+        preloadFailed: false,
+      };
+      this.activeShDegree = batch.shDegree;
+      this.activeShCoeffs = coefficients;
+      this.activeShTexels = shTexels;
+      this.setTemporalBatch(batch, time);
+      this.liveCount = liveCount;
+      return true;
+    } catch (error) {
+      if (!(error instanceof RendererCapabilityError)) throw error;
+      this.clear();
+      return false;
+    }
+  }
+
+  setCachedTemporalBatch(batch, time) {
+    const cache = this.temporalCache;
+    const chunks = batch.chunks.filter((chunk) => chunk.gaussians.count > 0);
+    const active = new Set(chunks.map((chunk) => chunk.chunkOffset));
+    let slots = chunks.map((chunk) => this.reserveTemporalSlot(chunk, active));
+    if (slots.includes(null)) {
+      // A discontinuous seek can leave free space split across several holes.
+      // Rebuild the batch contiguously in that case.
+      cache.slots.clear();
+      slots = chunks.map((chunk) => this.reserveTemporalSlot(chunk, active));
+      if (slots.includes(null)) {
+        this.temporalCache = null;
+        this.setTemporalBatch(batch, time);
+        return;
+      }
+    }
+    for (let i = 0; i < chunks.length; i++) {
+      const slot = slots[i];
+      this.uploadTemporalSlice(chunks[i], slot, slot.end - slot.start - slot.uploaded);
+      // Mark active chunks as recently used.
+      cache.slots.delete(chunks[i].chunkOffset);
+      cache.slots.set(chunks[i].chunkOffset, slot);
+    }
+    cache.active = active;
+    this.temporalRanges = slots;
+    this.temporalTotalCount = slots.reduce((count, { start, end }) => count + end - start, 0);
+    this.liveCount = 0;
+    this.frame = null;
+    this.isTemporal = true;
+    this.temporalKey = batch.key;
+    this.temporalTime = time;
+    this.temporalCutoff = batch.cutoff;
+    this.frameSerial += 1;
+    this.sortedForFrame = -1;
+  }
+
+  /** Find a span without moving any cached chunks. Only unprotected spans may be reused. */
+  reserveTemporalSlot(chunk, protectedOffsets) {
+    const { slots, capacity } = this.temporalCache;
+    const offset = chunk.chunkOffset;
+    const existing = slots.get(offset);
+    if (existing !== undefined) return existing;
+
+    const count = chunk.gaussians.count;
+    for (;;) {
+      let start = 0;
+      const ordered = [...slots.values()].sort((a, b) => a.start - b.start);
+      for (const slot of ordered) {
+        if (slot.start - start >= count) break;
+        start = slot.end;
+      }
+      if (capacity - start >= count) {
+        const slot = { start, end: start + count, uploaded: 0 };
+        slots.set(offset, slot);
+        return slot;
+      }
+      const oldest = [...slots.keys()].find((key) => !protectedOffsets.has(key));
+      if (oldest === undefined) return null;
+      slots.delete(oldest);
+    }
+  }
+
+  prepareTemporalChunks(chunks) {
+    const cache = this.temporalCache;
+    if (cache === null || cache.preloadFailed) return;
+
+    const protectedOffsets = new Set(cache.active);
+    let budget = TEMPORAL_UPLOAD_SLICE;
+    try {
+      for (const chunk of chunks) {
+        const count = chunk.gaussians.count;
+        if (count === 0) continue;
+        const slot = this.reserveTemporalSlot(chunk, protectedOffsets);
+        if (slot === null) break;
+        protectedOffsets.add(chunk.chunkOffset);
+        const size = Math.min(budget, count - slot.uploaded);
+        this.uploadTemporalSlice(chunk, slot, size);
+        budget -= size;
+        if (budget === 0) break;
+      }
+    } catch (error) {
+      if (!(error instanceof RendererCapabilityError)) throw error;
+      // Foreground upload retains authority to report actual failures.
+      cache.preloadFailed = true;
+    }
+  }
+
+  uploadTemporalSlice(chunk, slot, count) {
+    if (count === 0) return;
+
+    const { windows, supportK, shTexels } = this.temporalCache;
+    const from = slot.uploaded;
+    const start = slot.start + from;
+    const end = start + count;
+    this.packTemporalChunk(chunk.gaussians, windows, supportK, start, from, count);
+    this.uploadTemporalRange(start, end);
+
+    if (shTexels > 0) {
+      const bytesPerGaussian = chunk.sh.coefficients * 3;
+      packShRange(
+        this.shData, start, chunk.sh.values, count, bytesPerGaussian, shTexels * 4, from,
+      );
+      const gl = this.gl;
+      uploadTextureRows(
+        gl, this.shTexture, this.shLayout, this.shData, start * shTexels, end * shTexels,
+        gl.RGBA, gl.UNSIGNED_BYTE, "WebGL2 could not upload spherical harmonics",
+        "The chunk was not published.",
+      );
+    }
+    slot.uploaded += count;
+  }
+
+  packTemporalChunk(g, windows, supportK, start, from, count) {
+    packGeometryAndColorRange(
+      this.geometryData, this.colourData, start,
+      g.positions, g.scales, g.rotations, g.colors, count, from,
+    );
+
+    const firstComponent = from * 3;
+    const endComponent = (from + count) * 3;
+    this.tPos.set(g.positions.subarray(firstComponent, endComponent), start * 3);
+    this.tMot.set(g.motions.subarray(firstComponent, endComponent), start * 3);
+    this.tMu.set(g.muT.subarray(from, from + count), start);
+
+    const windowCount = windows ? windows.length >>> 1 : 0;
+    for (let i = 0; i < count; i++) {
+      const src = from + i;
+      const dst = start + i;
+      const t8 = dst * 8;
+      const sigma = g.sigmaT[src];
+      const finite = Number.isFinite(sigma);
+      const wi = g.windowIndex?.[src] ?? -1;
+      const hasWindow = wi >= 0 && wi < windowCount;
+      this.tHalfLife[dst] = finite ? Math.max(0, supportK * sigma) : Infinity;
+      // With no Window Table the SDK defines one empty [0, 0) window.
+      this.tWinLo[dst] = hasWindow ? windows[wi * 2] : 0;
+      this.tWinHi[dst] = hasWindow ? windows[wi * 2 + 1] : 0;
+      this.temporalData[t8] = g.motions[src * 3];
+      this.temporalData[t8 + 1] = g.motions[src * 3 + 1];
+      this.temporalData[t8 + 2] = g.motions[src * 3 + 2];
+      this.temporalData[t8 + 3] = g.muT[src];
+      this.temporalData[t8 + 4] = finite ? (sigma > 0 ? 1 / sigma : 1e30) : 0;
+    }
+  }
+
+  uploadTemporalRange(start, end) {
+    const gl = this.gl;
+    const failure = "The chunk was not published; this page may not have enough available GPU capacity.";
+    uploadTextureRows(
+      gl, this.geometryTexture, this.geometryLayout, this.geometryData, start * 3, end * 3,
+      gl.RGBA, gl.FLOAT, "WebGL2 could not upload temporal geometry", failure,
+    );
+    uploadTextureRows(
+      gl, this.colourTexture, this.colourLayout, this.colourData, start, end,
+      gl.RGBA, gl.UNSIGNED_BYTE, "WebGL2 could not upload temporal colours", failure,
+    );
+    uploadTextureRows(
+      gl, this.temporalTexture, this.temporalLayout, this.temporalData, start * 2, end * 2,
+      gl.RGBA, gl.FLOAT, "WebGL2 could not upload temporal parameters", failure,
+    );
+  }
+
+  ensureShTexture(totalTexels, exact = false) {
     const limit = this.maxTextureSize;
     if (totalTexels > limit * limit) return false;
     const gl = this.gl;
     if (this.shTexture === null || totalTexels > this.shCapacityTexels) {
-      const targetTexels = Math.min(limit * limit, Math.max(totalTexels, this.shCapacityTexels * 2));
+      const targetTexels = Math.min(limit * limit, Math.max(totalTexels, exact ? 0 : this.shCapacityTexels * 2));
       const layout = layoutFor(targetTexels, limit);
       const tex = createTexture(gl);
       while (gl.getError() !== gl.NO_ERROR) {}
@@ -726,10 +831,10 @@ export class SplatRenderer {
     this.activeShTexels = texelsPerGaussian;
   }
 
-  ensureTemporalCapacity(count) {
+  ensureTemporalCapacity(count, exact = false) {
     if (this.temporalTexture !== null && count <= this.temporalCapacity) return true;
     const limit = this.maxTextureSize;
-    const target = Math.min(Math.floor((limit * limit) / 2), Math.max(count, TEXTURE_WIDTH, this.temporalCapacity * 2));
+    const target = Math.min(Math.floor((limit * limit) / 2), Math.max(count, TEXTURE_WIDTH, exact ? 0 : this.temporalCapacity * 2));
     if (count > target) return false;
     const layout = layoutFor(target * 2, limit);
     const gl = this.gl;
@@ -867,7 +972,6 @@ export class SplatRenderer {
       return this.sortedVisible;
     }
 
-    const count = this.temporalTotalCount;
     const tPos = this.tPos;
     const tMot = this.tMot;
     const tMu = this.tMu;
@@ -890,38 +994,40 @@ export class SplatRenderer {
     let minDepth = Infinity;
     let maxDepth = -Infinity;
 
-    for (let i = 0; i < count; i++) {
-      if (!(tLo[i] <= t && t < tHi[i])) continue;
-      const half = tHalf[i];
-      let x, y, z;
-      const c3 = i * 3;
-      if (half === Infinity) {
-        // Persistent static Gaussian (sigma_t = inf, motion = 0): zero temporal math.
-        x = tPos[c3];
-        y = tPos[c3 + 1];
-        z = tPos[c3 + 2];
-      } else {
-        const dt = t - tMu[i];
-        if (dt > half || dt < -half) continue;
-        x = tPos[c3] + tMot[c3] * dt;
-        y = tPos[c3 + 1] + tMot[c3 + 1] * dt;
-        z = tPos[c3 + 2] + tMot[c3 + 2] * dt;
+    for (const { start, end } of this.temporalRanges) {
+      for (let i = start; i < end; i++) {
+        if (!(tLo[i] <= t && t < tHi[i])) continue;
+        const half = tHalf[i];
+        let x, y, z;
+        const c3 = i * 3;
+        if (half === Infinity) {
+          // Persistent static Gaussian (sigma_t = inf, motion = 0): zero temporal math.
+          x = tPos[c3];
+          y = tPos[c3 + 1];
+          z = tPos[c3 + 2];
+        } else {
+          const dt = t - tMu[i];
+          if (dt > half || dt < -half) continue;
+          x = tPos[c3] + tMot[c3] * dt;
+          y = tPos[c3 + 1] + tMot[c3 + 1] * dt;
+          z = tPos[c3 + 2] + tMot[c3 + 2] * dt;
+        }
+        live += 1;
+
+        const vz = v2 * x + v6 * y + v10 * z + v14;
+        if (!(vz < -near)) continue;
+        const negZ = -vz;
+        const vx = v0 * x + v4 * y + v8 * z + v12;
+        if (Math.abs(vx) > negZ * tanHalfX + pad) continue;
+        const vy = v1 * x + v5 * y + v9 * z + v13;
+        if (Math.abs(vy) > negZ * tanHalfY + pad) continue;
+
+        depths[visible] = vz;
+        visIndices[visible] = i;
+        if (vz < minDepth) minDepth = vz;
+        if (vz > maxDepth) maxDepth = vz;
+        visible += 1;
       }
-      live += 1;
-
-      const vz = v2 * x + v6 * y + v10 * z + v14;
-      if (!(vz < -near)) continue;
-      const negZ = -vz;
-      const vx = v0 * x + v4 * y + v8 * z + v12;
-      if (Math.abs(vx) > negZ * tanHalfX + pad) continue;
-      const vy = v1 * x + v5 * y + v9 * z + v13;
-      if (Math.abs(vy) > negZ * tanHalfY + pad) continue;
-
-      depths[visible] = vz;
-      visIndices[visible] = i;
-      if (vz < minDepth) minDepth = vz;
-      if (vz > maxDepth) maxDepth = vz;
-      visible += 1;
     }
 
     this.liveCount = live;
@@ -1044,7 +1150,7 @@ export class SplatRenderer {
     }
   }
 
-  ensureCapacity(count) {
+  ensureCapacity(count, exact = false) {
     if (count <= this.capacity) return;
     const limit = this.maxTextureSize;
     const supported = Math.floor((limit * limit) / 3);
@@ -1056,7 +1162,7 @@ export class SplatRenderer {
           `not draw it. A renderer that tiles its data across several textures would.`,
       );
     }
-    let capacity = Math.min(supported, Math.max(count, TEXTURE_WIDTH, this.capacity * 2));
+    let capacity = Math.min(supported, Math.max(count, TEXTURE_WIDTH, exact ? 0 : this.capacity * 2));
     const gl = this.gl;
     let allocation = allocateCapacity(gl, capacity, limit);
     if ((allocation.error !== gl.NO_ERROR || allocation.stagingError) && capacity !== count) {
@@ -1099,12 +1205,16 @@ export class SplatRenderer {
   }
 }
 
-function packGeometryAndColorRange(geometry, colours, dstOffset, centers, scales, rotations, fcolors, count) {
+function temporalSupport(cutoff) {
+  return cutoff > 0 && cutoff < 1 ? Math.sqrt(-2 * Math.log(cutoff)) : 100;
+}
+
+function packGeometryAndColorRange(geometry, colours, dstOffset, centers, scales, rotations, fcolors, count, sourceOffset = 0) {
   for (let i = 0; i < count; i++) {
     const dst = dstOffset + i;
     const at = dst * 12;
-    const c3 = i * 3;
-    const c4 = i * 4;
+    const c3 = (sourceOffset + i) * 3;
+    const c4 = (sourceOffset + i) * 4;
     const d4 = dst * 4;
 
     geometry[at] = centers[c3];
@@ -1153,12 +1263,12 @@ function packGeometryAndColorRange(geometry, colours, dstOffset, centers, scales
   }
 }
 
-function packShRange(dst, dstGaussianOffset, src, count, bytesPerGaussian, strideBytes) {
+function packShRange(dst, dstGaussianOffset, src, count, bytesPerGaussian, strideBytes, sourceOffset = 0) {
   if (strideBytes === bytesPerGaussian) {
-    dst.set(src.subarray(0, count * bytesPerGaussian), dstGaussianOffset * strideBytes);
+    dst.set(src.subarray(sourceOffset * bytesPerGaussian, (sourceOffset + count) * bytesPerGaussian), dstGaussianOffset * strideBytes);
   } else {
     for (let i = 0; i < count; i++) {
-      const sOff = i * bytesPerGaussian;
+      const sOff = (sourceOffset + i) * bytesPerGaussian;
       const dOff = (dstGaussianOffset + i) * strideBytes;
       for (let b = 0; b < bytesPerGaussian; b++) {
         dst[dOff + b] = src[sOff + b];

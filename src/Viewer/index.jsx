@@ -32,6 +32,7 @@ import styles from "./styles.module.css";
 const READOUT_INTERVAL = 100;
 /** Longest metadata/index opening may retain the page's busy state. */
 const OPENING_TIMEOUT_MS = 15_000;
+const PLAYBACK_LOOKAHEAD_SEC = 0.85;
 
 class ViewerCapabilityError extends Error {
   constructor(message) {
@@ -133,6 +134,8 @@ export default function Viewer() {
     let fpsFrames = 0;
     let fpsWindowStart = previous;
     let measuredFps = 0;
+    let lastDisplayedTime;
+    let lastDisplayedPlayable;
     /**
      * The current frame request, if any. Both parts of its identity matter: `serial`
      * changes when the visitor opens another resource, while `generation` changes when
@@ -271,6 +274,7 @@ export default function Viewer() {
           pendingOpen.readable,
           pendingOpen.label,
           pendingOpen.transportAbort,
+          pendingOpen.file,
         );
         return;
       }
@@ -292,7 +296,10 @@ export default function Viewer() {
           // this range read was pending, leave `rendered` invalid so the loop requests
           // that newer instant instead of labelling this older frame with the new time.
           if (!frameIsCurrent(token) || current.time !== wanted) return;
-          targetRenderer.setFrame(frame);
+          const batch = playable.preparePlayback ? playable.temporalBatchSync(wanted) : null;
+          if (batch === null || !targetRenderer.setTemporalLanding(batch, wanted, frame.count)) {
+            targetRenderer.setFrame(frame);
+          }
           current.rendered = wanted;
         } catch (failure) {
           const release = releaseFrame(token);
@@ -303,6 +310,7 @@ export default function Viewer() {
           )
             return;
           current.playable = null;
+          transportAbortRef.current?.abort();
           targetRenderer.clear();
           setPlaying(false);
           setDecodeFailed(true);
@@ -352,8 +360,8 @@ export default function Viewer() {
         if (!pendingCurrent && playback.rendered !== playback.time) {
           const wanted = playback.time;
           // Synchronous GPU temporal fast path: when all chunks covering `wanted` are
-          // cached and there are no Object Tracks, update GPU time immediately in this
-          // animation frame (zero async frame-skipping, zero texture re-upload).
+          // decoded and there are no Object Tracks, submit the requested time in this
+          // animation frame. Resident chunks already have their textures on the GPU.
           const syncBatch = playable.temporalBatchSync?.(wanted) ?? null;
           if (syncBatch !== null) {
             try {
@@ -362,6 +370,7 @@ export default function Viewer() {
             } catch (failure) {
               playback.playable = null;
               playback.playing = false;
+              transportAbortRef.current?.abort();
               renderer.clear();
               setPlaying(false);
               setDecodeFailed(true);
@@ -406,6 +415,7 @@ export default function Viewer() {
                   return;
                 current.playable = null;
                 current.playing = false;
+                transportAbortRef.current?.abort();
                 targetRenderer.clear();
                 setPlaying(false);
                 setDecodeFailed(true);
@@ -417,6 +427,13 @@ export default function Viewer() {
       }
 
       try {
+        if (playable?.preparePlayback && playback.playable === playable) {
+          const from = playback.time;
+          const ready = playable.prefetchRange(from, from + PLAYBACK_LOOKAHEAD_SEC, {
+            wrap: playback.loop,
+          });
+          renderer.prepareTemporalChunks(ready);
+        }
         renderer.draw(cameraRef.current);
       } catch (failure) {
         // WebGL transfer calls report resource failures through getError rather than by
@@ -424,6 +441,7 @@ export default function Viewer() {
         // animation-frame exception cannot leave stale GPU data labelled as current.
         playback.playable = null;
         playback.playing = false;
+        transportAbortRef.current?.abort();
         renderer.clear();
         setPlaying(false);
         setDecodeFailed(true);
@@ -431,7 +449,15 @@ export default function Viewer() {
         setError(failure);
       }
 
-      fpsFrames += 1;
+      if (
+        !playback.playing ||
+        playback.rendered !== lastDisplayedTime ||
+        playback.playable !== lastDisplayedPlayable
+      ) {
+        fpsFrames += 1;
+      }
+      lastDisplayedTime = playback.rendered;
+      lastDisplayedPlayable = playback.playable;
       const fpsElapsed = now - fpsWindowStart;
       if (fpsElapsed >= 350) {
         measuredFps = Math.round((fpsFrames * 1000) / fpsElapsed);
@@ -484,7 +510,7 @@ export default function Viewer() {
 
   // --- opening a file ------------------------------------------------------
 
-  const open = useCallback(async (readable, label, transportAbort = null) => {
+  const open = useCallback(async (readable, label, transportAbort = null, file = null) => {
     // Nothing to open a file into. Restate why rather than replacing it with a refusal
     // about the file, which is not the thing that is wrong.
     if (setupFailureRef.current !== null) {
@@ -493,7 +519,7 @@ export default function Viewer() {
         // once GPU resources have been rebuilt it is opened through the ordinary serial
         // path, so a startup loss cannot silently eat the visitor's first file.
         pendingOpenRef.current?.transportAbort?.abort();
-        pendingOpenRef.current = { readable, label, transportAbort };
+        pendingOpenRef.current = { readable, label, transportAbort, file };
       } else {
         transportAbort?.abort();
       }
@@ -531,7 +557,7 @@ export default function Viewer() {
     rendererRef.current?.clear();
     try {
       const playable = await openingWithin(
-        openScene(readable),
+        openScene(readable, { file, signal: transportAbort?.signal }),
         transportAbort,
         OPENING_TIMEOUT_MS,
       );
@@ -561,6 +587,7 @@ export default function Viewer() {
       setScene(playable);
     } catch (failure) {
       if (current()) {
+        transportAbort?.abort();
         fileFailureRef.current = failure;
         // A file or transport failure can finish after context loss. Retain it so WebGL
         // restoration can reveal the file's answer, but until then the blank, disabled
@@ -580,6 +607,7 @@ export default function Viewer() {
         new AbortableReadable(new BlobReadable(file), transportAbort.signal),
         `${file.name} — ${formatBytes(file.size)}, read in this page`,
         transportAbort,
+        file,
       );
     },
     [open],
